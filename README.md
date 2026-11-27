@@ -8,6 +8,7 @@ Implantação do [OpenGeoSGB](https://github.com/nds-cprm/opengeosgb) (GeoNode d
 compose/
 ├── docker-compose.yml   # stack completo, só com imagens publicadas
 ├── django/uwsgi.ini     # uwsgi.ini do Django, montado como config sobre o da imagem
+├── .env.example         # exemplo do .env (de dev), com segredos em branco
 └── .env                 # variáveis do ambiente (não versionado)
 ```
 
@@ -25,11 +26,11 @@ Redis, memcached e o mailserver de depuração usam imagens oficiais do Docker H
 
 ## Uso
 
-O compose lê o arquivo `.env` do próprio diretório, que não faz parte do repositório. Crie-o a partir do `.env.sample` do repositório `opengeosgb` (referência de todas as variáveis) e defina `OPENGEOSGB_VERSION` com uma versão publicada:
+O compose lê o arquivo `.env` do próprio diretório, que não faz parte do repositório. Crie-o a partir do `.env.example` (preencha os segredos em branco: senhas, `SECRET_KEY` e `OAUTH2_CLIENT_SECRET`; ajuste hosts e URLs). A referência de todas as variáveis é o `.env.sample` do repositório `opengeosgb`.
 
 ```bash
 cd compose
-# crie o .env aqui, com OPENGEOSGB_VERSION=<versão publicada>
+cp .env.example .env     # e edite o .env
 docker compose pull
 docker compose up -d
 docker compose logs -f django celery
