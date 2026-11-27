@@ -1,0 +1,264 @@
+# Compose de implantação do OpenGeoSGB: junta o docker-compose.yml e o docker-compose.opengeosgb.yml do
+# repositório opengeosgb, sem as instruções de build e sem o bind de ./src. Todas as imagens são baixadas
+# do GHCR (ghcr.io/nds-cprm), nas versões definidas no .env:
+#   - django e celery: opengeosgb-geonode:${OPENGEOSGB_VERSION}
+#   - nginx, geoserver, postgis e letsencrypt: opengeosgb-<imagem>:<versão do software>
+# Uso: docker compose pull && docker compose up -d   (ou podman compose)
+# O .env deste diretório é lido pelo próprio compose (variáveis ${...}) e pelos serviços (env_file).
+# Dev: portas 8000 (django), 8080 (geoserver), 5432 (db) e 1025 (mailserver) NÃO são publicadas aqui.
+#
+# Sem root e com o filesystem da imagem somente leitura (read_only): cada serviço roda com um usuário
+# sem privilégio e só grava nos volumes e tmpfs listados abaixo.
+
+# Rotação dos logs do container (docker logs): até 5 arquivos de 10 MB por container.
+x-logging:
+  &default-logging
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-common-django:
+  &default-common-django
+  logging: *default-logging
+  image: "ghcr.io/nds-cprm/opengeosgb-geonode:${OPENGEOSGB_VERSION:?defina OPENGEOSGB_VERSION no .env}"
+  restart: unless-stopped
+  env_file:
+    - .env
+  volumes:
+    - statics:/mnt/volumes/statics
+    - geoserver-data-dir:/geoserver_data/data
+    - backup-restore:/backup_restore
+    - data:/data
+    - tmp:/tmp
+  depends_on:
+    db:
+      condition: service_healthy
+    memcached:
+      condition: service_healthy
+  # UID arbitrário com grupo 0: as imagens dão aos diretórios graváveis g=u
+  user: '1000:0'
+  read_only: true
+  environment:
+    # O UID 1000 é o "ubuntu" da imagem base, com HOME somente leitura. Vale também para o "exec".
+    - HOME=/tmp
+
+services:
+
+  # Aplicação Django do projeto, que inclui o GeoNode.
+  django:
+    << : *default-common-django
+    container_name: django4${COMPOSE_PROJECT_NAME}
+    mem_limit: 6g
+    cpus: 5
+    healthcheck:
+      test: "curl -m 10 --fail --silent --write-out 'HTTP CODE : %{http_code}\n' --output /dev/null http://django:8000/"
+      start_period: 60s
+      interval: 60s
+      timeout: 10s
+      retries: 2
+    environment:
+      - IS_CELERY=False
+      - HOME=/tmp
+    entrypoint: ["/usr/src/project/entrypoint.sh"]
+    command: "uwsgi --ini /usr/src/project/uwsgi.ini"
+    # Substitui o uwsgi.ini da imagem (./django/uwsgi.ini, ver "configs" no fim do arquivo)
+    configs:
+      - source: uwsgi_ini
+        target: /usr/src/project/uwsgi.ini
+
+  # Worker do Celery que executa as tarefas criadas pelo Django.
+  celery:
+    << : *default-common-django
+    container_name: celery4${COMPOSE_PROJECT_NAME}
+    mem_limit: 6g
+    cpus: 4
+    depends_on:
+      django:
+        condition: service_healthy
+    environment:
+      - IS_CELERY=True
+      - HOME=/tmp
+    entrypoint: ["/usr/src/project/entrypoint.sh"]
+    command: "celery-cmd"
+
+  # Nginx serve os estáticos e a mídia do Django e faz proxy para o Django e o GeoServer.
+  geonode:
+    logging: *default-logging
+    image: ghcr.io/nds-cprm/opengeosgb-nginx:${NGINX_BASE_IMAGE_VERSION}
+    container_name: nginx4${COMPOSE_PROJECT_NAME}
+    mem_limit: 1g
+    cpus: 2
+    env_file:
+      - .env
+    # RESOLVER (DNS do nginx) é detectado pelo /etc/resolv.conf do container quando não definido no .env.
+    # A imagem é nginx-unprivileged: dentro do container escuta em 8080 (HTTP) e 8443 (HTTPS).
+    ports:
+      - "${HTTP_PORT}:8080"
+      - "${HTTPS_PORT}:8443"
+    volumes:
+      - nginx-certificates:/geonode-certificates
+      # Somente leitura: o nginx só serve os estáticos e a mídia gravados pelo GeoNode
+      - statics:/mnt/volumes/statics:ro
+      # Temporários de resposta (proxy_temp_path) em disco: volume anônimo, um por container.
+      # Cada download lento ocupa até NGINX_PROXY_MAX_TEMP_FILE_SIZE (padrão 2 GB).
+      - /var/cache/nginx
+    restart: unless-stopped
+    read_only: true
+    # O tmpfs ocupa RAM: só a configuração gerada, o pid e os temporários pequenos.
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+
+  memcached:
+    logging: *default-logging
+    image: memcached:alpine
+    container_name: memcached4${COMPOSE_PROJECT_NAME}
+    mem_limit: 256m
+    cpus: 0.5
+    command: memcached ${MEMCACHED_OPTIONS}
+    restart: unless-stopped
+    healthcheck:
+      test: nc -z 127.0.0.1 11211
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 30s
+    # A imagem já roda como "memcache" e não grava nada
+    read_only: true
+
+  # Certificados Let's Encrypt. Desligado (replicas: 0), como no stack de desenvolvimento: para usar,
+  # troque para 1 e defina LETSENCRYPT_MODE no .env.
+  letsencrypt:
+    logging: *default-logging
+    image: ghcr.io/nds-cprm/opengeosgb-letsencrypt:${LETSENCRYPT_BASE_IMAGE_VERSION}
+    container_name: letsencrypt4${COMPOSE_PROJECT_NAME}
+    env_file:
+      - .env
+    volumes:
+      - nginx-certificates:/geonode-certificates
+    restart: unless-stopped
+    # Continua como root e sem read_only: o crond do busybox precisa de root para rodar o certbot
+    deploy:
+      # mode explícito: o podman-compose só respeita "replicas" quando mode é "replicated"
+      mode: replicated
+      replicas: 0
+
+  geoserver:
+    logging: *default-logging
+    image: ghcr.io/nds-cprm/opengeosgb-geoserver:${GEOSERVER_BASE_IMAGE_VERSION}
+    container_name: geoserver4${COMPOSE_PROJECT_NAME}
+    # VM de 16 vCPU e 32 GB: os limites de memória somam 29,8 GB (sobram ~2,2 GB para SO, Docker e cache de
+    # página). Os de CPU são tetos e somam mais que 16 de propósito. O de memória é rígido (OOM kill).
+    # Heap do GeoServer: -Xms8G -Xmx8G (GEOSERVER_JAVA_OPTS), mais ~3 GB fora do heap.
+    mem_limit: 11g
+    cpus: 6
+    healthcheck:
+      test: "curl -m 10 --fail --silent --write-out 'HTTP CODE : %{http_code}\n' --output /dev/null http://geoserver:8080/geoserver/ows"
+      start_period: 60s
+      interval: 60s
+      timeout: 10s
+      retries: 2
+    env_file:
+      - .env
+    # O data dir é populado pela própria imagem no primeiro boot (volume sem global.xml).
+    # Sem porta publicada: o acesso externo passa pelo nginx (/geoserver/).
+    volumes:
+      - statics:/mnt/volumes/statics
+      - geoserver-data-dir:/geoserver_data/data
+      - backup-restore:/backup_restore
+      - data:/data
+      - tmp:/tmp
+    restart: unless-stopped
+    depends_on:
+      django:
+        condition: service_healthy
+    user: '1000:0'
+    read_only: true
+    tmpfs:
+      # java.io.tmpdir do Tomcat: base EPSG e bibliotecas nativas extraídas pelos jars, por isso "exec"
+      - /usr/local/tomcat/temp:mode=1777,exec
+      # JSPs compiladas e o wicket-filestore da interface web
+      - /usr/local/tomcat/work:mode=1777
+      # Arquivos do JULI do Tomcat; o conteúdo já sai no console (docker logs)
+      - /usr/local/tomcat/logs:mode=1777,size=256m
+    environment:
+      - PROXY_BASE_URL=${NGINX_BASE_URL}/geoserver
+      # no Podman o HOME de um UID sem passwd vira o WORKDIR, do root
+      - HOME=/tmp
+
+  # Banco PostGIS.
+  db:
+    logging: *default-logging
+    image: ghcr.io/nds-cprm/opengeosgb-postgis:${POSTGRES_BASE_IMAGE_VERSION}-${POSTGIS_BASE_IMAGE_VERSION}
+    command: postgres -c "max_connections=${POSTGRESQL_MAX_CONNECTIONS}"
+    container_name: db4${COMPOSE_PROJECT_NAME}
+    mem_limit: 5g
+    cpus: 4
+    env_file:
+      - .env
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - dbbackups:/pg_backups
+    restart: unless-stopped
+    healthcheck:
+      test: "pg_isready -d postgres -U postgres"
+    # Usuário "postgres" da imagem (70 no Alpine), dono do volume dbdata. Volumes criados como root
+    # precisam de "chown -R 70:70" antes da primeira subida.
+    user: postgres
+    read_only: true
+    tmpfs:
+      - /run/postgresql:mode=1777
+      - /tmp:mode=1777
+
+  # Servidor SMTP de depuração (só registra os e-mails no log). Para e-mail real, aponte
+  # DJANGO_EMAIL_HOST no .env para o servidor SMTP e remova este serviço.
+  mailserver:
+    logging: *default-logging
+    image: python:3.11-alpine
+    user: nobody
+    read_only: true
+    container_name: mailserver4${COMPOSE_PROJECT_NAME}
+    mem_limit: 64m
+    cpus: 0.25
+    restart: unless-stopped
+    command: >
+      sh -c "python -m smtpd -d -c DebuggingServer -n 0.0.0.0:1025"
+
+  # Redis, necessário para o Celery.
+  redis:
+    logging: *default-logging
+    image: redis:7-alpine
+    container_name: redis4${COMPOSE_PROJECT_NAME}
+    mem_limit: 512m
+    cpus: 1
+    volumes:
+      - redisdata:/data
+    restart: unless-stopped
+    # Usuário "redis" da imagem (999:1000), dono do volume redisdata
+    user: redis
+    read_only: true
+
+volumes:
+  statics:
+    name: ${COMPOSE_PROJECT_NAME}-statics
+  nginx-certificates:
+    name: ${COMPOSE_PROJECT_NAME}-nginxcerts
+  geoserver-data-dir:
+    name: ${COMPOSE_PROJECT_NAME}-gsdatadir
+  dbdata:
+    name: ${COMPOSE_PROJECT_NAME}-dbdata
+  dbbackups:
+    name: ${COMPOSE_PROJECT_NAME}-dbbackups
+  backup-restore:
+    name: ${COMPOSE_PROJECT_NAME}-backup-restore
+  data:
+    name: ${COMPOSE_PROJECT_NAME}-data
+  tmp:
+    name: ${COMPOSE_PROJECT_NAME}-tmp
+  redisdata:
+    name: ${COMPOSE_PROJECT_NAME}-redisdata
+
+# uwsgi.ini do Django, montado sobre o da imagem. Para mudar, edite django/uwsgi.ini e recrie o django
+# ("up -d django").
+configs:
+  uwsgi_ini:
+    file: ./django/uwsgi.ini
