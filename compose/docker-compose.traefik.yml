@@ -1,0 +1,43 @@
+
+x-network:
+  &default-network
+  networks:
+    - default
+
+services:
+  django:
+    << : *default-network
+
+  celery:
+    << : *default-network
+
+  geonode:
+    ports: !reset []
+    labels:
+      - "traefik.enable=true"
+      # O nginx está em duas redes: o Traefik precisa usar o IP da rede dele, não o da default
+      - "traefik.docker.network=traefik_default"
+      - "traefik.http.routers.sandbox.rule=Host(`${HTTP_HOST}`)"
+      - "traefik.http.services.sandbox.loadbalancer.server.port=8080"
+      - "traefik.http.routers.sandbox.tls=true"
+    networks:
+      - default
+      - traefik_default
+
+  memcached:
+    << : *default-network
+
+  geoserver:
+    << : *default-network
+
+  db:
+    << : *default-network
+
+  redis:
+    << : *default-network
+
+networks:
+  default:
+  traefik_default:
+    external: true
+      
