@@ -209,20 +209,6 @@ services:
       - /run/postgresql:mode=1777
       - /tmp:mode=1777
 
-  # Servidor SMTP de depuração (só registra os e-mails no log). Para e-mail real, aponte
-  # DJANGO_EMAIL_HOST no .env para o servidor SMTP e remova este serviço.
-  mailserver:
-    logging: *default-logging
-    image: python:3.11-alpine
-    user: nobody
-    read_only: true
-    container_name: mailserver4${COMPOSE_PROJECT_NAME}
-    mem_limit: 64m
-    cpus: 0.25
-    restart: unless-stopped
-    command: >
-      sh -c "python -m smtpd -d -c DebuggingServer -n 0.0.0.0:1025"
-
   # Redis, necessário para o Celery.
   redis:
     logging: *default-logging
